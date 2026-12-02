@@ -121,7 +121,10 @@ func normalizeBackend(raw string) string {
 func normalizeAppServerURL(raw string) string {
 	url := strings.TrimSpace(raw)
 	if url == "" {
-		return "ws://127.0.0.1:3845"
+		// The app-server backend speaks JSON-RPC over stdio. On Codex 0.152+
+		// passing --listen switches it to listener mode and leaves stdio
+		// unresponsive, so stdio is the default and connect omits --listen.
+		return "stdio://"
 	}
 	if strings.EqualFold(url, "stdio") {
 		return "stdio://"

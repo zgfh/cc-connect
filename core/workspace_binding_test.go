@@ -199,6 +199,32 @@ func TestWorkspaceBindingManager_InheritChannelKeyDoesNotOverwriteDestination(t 
 	}
 }
 
+func TestWorkspaceBindingManager_ScopedLookupFallsBackToGroupBinding(t *testing.T) {
+	mgr := NewWorkspaceBindingManager(filepath.Join(t.TempDir(), "bindings.json"))
+	projectKey := "project:claude"
+	groupKey := workspaceChannelKey("feishu", "oc_chat")
+	topicKey := workspaceChannelKey("feishu", "oc_chat:topic:om_root")
+	mgr.Bind(projectKey, groupKey, "group", "/workspace/group")
+
+	if b := mgr.Lookup(projectKey, topicKey); b == nil || b.Workspace != "/workspace/group" {
+		t.Fatalf("expected topic to inherit group binding, got %+v", b)
+	}
+}
+
+func TestWorkspaceBindingManager_ScopedUnbindKeepsGroupBinding(t *testing.T) {
+	mgr := NewWorkspaceBindingManager(filepath.Join(t.TempDir(), "bindings.json"))
+	projectKey := "project:claude"
+	groupKey := workspaceChannelKey("feishu", "oc_chat")
+	topicKey := workspaceChannelKey("feishu", "oc_chat:topic:om_root")
+	mgr.Bind(projectKey, groupKey, "group", "/workspace/group")
+	mgr.Bind(projectKey, topicKey, "topic", "/workspace/topic")
+	mgr.Unbind(projectKey, topicKey)
+
+	if b := mgr.Lookup(projectKey, groupKey); b == nil || b.Workspace != "/workspace/group" {
+		t.Fatalf("expected group binding to remain, got %+v", b)
+	}
+}
+
 func TestWorkspaceBindingManager_InheritChannelKeyConcurrentTopics(t *testing.T) {
 	mgr := NewWorkspaceBindingManager(filepath.Join(t.TempDir(), "bindings.json"))
 	projectKey := "project:claude"

@@ -178,6 +178,8 @@ type appServerSession struct {
 
 	stateMu      sync.Mutex
 	pendingMsgs  []string
+	fileChanges  map[string]string
+	itemTools    map[string]string
 	currentTurn  string
 	preambleSent bool
 
@@ -209,6 +211,8 @@ func newAppServerSession(ctx context.Context, url, workDir, model, effort, mode,
 		cancel:           cancel,
 		pending:          make(map[int64]chan rpcResponseEnvelope),
 		pendingApprovals: make(map[string]chan core.PermissionResult),
+		fileChanges:      make(map[string]string),
+		itemTools:        make(map[string]string),
 		preambleSent:     resumeID != "" && resumeID != core.ContinueSession,
 	}
 	s.alive.Store(true)
@@ -236,8 +240,9 @@ func newAppServerSession(ctx context.Context, url, workDir, model, effort, mode,
 
 func (s *appServerSession) connect() error {
 	args := []string{"app-server"}
-	if strings.TrimSpace(s.url) != "" {
-		args = append(args, "--listen", strings.TrimSpace(s.url))
+	listenURL := strings.TrimSpace(s.url)
+	if !strings.EqualFold(listenURL, "stdio") && !strings.EqualFold(listenURL, "stdio://") && listenURL != "" {
+		args = append(args, "--listen", listenURL)
 	}
 	if model := strings.TrimSpace(s.model); model != "" {
 		args = append(args, "-c", fmt.Sprintf("model=%q", model))
@@ -655,11 +660,33 @@ func (s *appServerSession) handlePermissionsApproval(rawID json.RawMessage, para
 	s.approvalsMu.Unlock()
 
 	s.flushPendingAsThinking()
+	toolName := "Permissions"
+	toolInput := appServerJSON(params)
+	// Newer Codex app-server versions send file-change approvals through the
+	// generic permissions method. Keep the approval prompt consistent with the
+	// dedicated item/fileChange method when the corresponding item is cached.
+	if itemID, _ := params["itemId"].(string); itemID != "" {
+		if changes := s.fileChangeInput(itemID); changes != "" {
+			s.stateMu.Lock()
+			toolName = s.itemTools[itemID]
+			s.stateMu.Unlock()
+			if toolName == "" {
+				toolName = "Patch"
+			}
+			toolInput = changes
+		} else if strings.HasPrefix(itemID, "exec-") {
+			toolName = "Bash"
+			toolInput = "Command execution"
+		} else {
+			toolName = "Patch"
+			toolInput = "File changes"
+		}
+	}
 	s.emit(core.Event{
 		Type:         core.EventPermissionRequest,
 		RequestID:    requestID,
-		ToolName:     "Permissions",
-		ToolInput:    appServerJSON(params),
+		ToolName:     toolName,
+		ToolInput:    toolInput,
 		ToolInputRaw: params,
 	})
 
@@ -1107,6 +1134,8 @@ func (s *appServerSession) handleNotification(method string, paramsRaw json.RawM
 			s.stateMu.Lock()
 			s.currentTurn = notif.Turn.ID
 			s.pendingMsgs = s.pendingMsgs[:0]
+			clear(s.fileChanges)
+			clear(s.itemTools)
 			s.stateMu.Unlock()
 			s.storeContextUsage(nil)
 		}
@@ -1177,6 +1206,12 @@ func (s *appServerSession) handleItemStarted(item map[string]any) {
 	switch itemType {
 	case "commandExecution":
 		command, _ := item["command"].(string)
+		if itemID, _ := item["id"].(string); itemID != "" && command != "" {
+			s.stateMu.Lock()
+			s.fileChanges[itemID] = command
+			s.itemTools[itemID] = "Bash"
+			s.stateMu.Unlock()
+		}
 		s.emit(core.Event{Type: core.EventToolUse, ToolName: "Bash", ToolInput: command})
 
 	case "mcpToolCall":
@@ -1194,8 +1229,54 @@ func (s *appServerSession) handleItemStarted(item map[string]any) {
 		s.emit(core.Event{Type: core.EventToolUse, ToolName: tool, ToolInput: appServerJSON(item["arguments"])})
 
 	case "fileChange":
-		s.emit(core.Event{Type: core.EventToolUse, ToolName: "Patch", ToolInput: appServerJSON(item["changes"])})
+		changes := appServerFileChangesInput(item["changes"])
+		if itemID, _ := item["id"].(string); itemID != "" && changes != "" {
+			s.stateMu.Lock()
+			s.fileChanges[itemID] = changes
+			s.itemTools[itemID] = "Patch"
+			s.stateMu.Unlock()
+		}
+		s.emit(core.Event{Type: core.EventToolUse, ToolName: "Patch", ToolInput: changes})
 	}
+}
+
+func appServerFileChangesInput(raw any) string {
+	changes, ok := raw.([]any)
+	if !ok || len(changes) == 0 {
+		return appServerJSON(raw)
+	}
+	parts := make([]string, 0, len(changes))
+	for _, rawChange := range changes {
+		change, ok := rawChange.(map[string]any)
+		if !ok {
+			continue
+		}
+		path, _ := change["path"].(string)
+		diff, _ := change["diff"].(string)
+		path = strings.TrimSpace(path)
+		diff = strings.TrimSpace(diff)
+		if path == "" && diff == "" {
+			continue
+		}
+		part := path
+		if diff != "" {
+			if part != "" {
+				part += "\n"
+			}
+			part += "```diff\n" + diff + "\n```"
+		}
+		parts = append(parts, part)
+	}
+	if len(parts) == 0 {
+		return appServerJSON(raw)
+	}
+	return strings.Join(parts, "\n\n")
+}
+
+func (s *appServerSession) fileChangeInput(itemID string) string {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	return s.fileChanges[itemID]
 }
 
 func (s *appServerSession) handleItemCompleted(item map[string]any) {

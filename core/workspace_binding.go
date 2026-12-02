@@ -80,11 +80,27 @@ func workspaceChannelKeyCandidates(channelKey string) []string {
 	if channelKey == "" {
 		return nil
 	}
-	legacyKey := legacyWorkspaceChannelKey(channelKey)
-	if legacyKey == channelKey {
-		return []string{channelKey}
+	candidates := []string{channelKey}
+
+	// A scoped conversation key is commonly encoded as
+	// "<platform>:<group>:<scope>:<id>".  The group binding is the default
+	// for conversations that do not have their own binding, so try the
+	// platform+group key before the old unscoped compatibility key.
+	if platformEnd := strings.IndexByte(channelKey, ':'); platformEnd >= 0 {
+		rest := channelKey[platformEnd+1:]
+		if scopeEnd := strings.IndexByte(rest, ':'); scopeEnd >= 0 {
+			groupKey := channelKey[:platformEnd+1] + rest[:scopeEnd]
+			if groupKey != channelKey {
+				candidates = append(candidates, groupKey)
+			}
+		}
 	}
-	return []string{channelKey, legacyKey}
+
+	legacyKey := legacyWorkspaceChannelKey(channelKey)
+	if legacyKey != channelKey && legacyKey != candidates[len(candidates)-1] {
+		candidates = append(candidates, legacyKey)
+	}
+	return candidates
 }
 
 func (m *WorkspaceBindingManager) lookupLocked(projectKey, channelKey string) *WorkspaceBinding {
@@ -154,8 +170,12 @@ func (m *WorkspaceBindingManager) Unbind(projectKey, channelKey string) {
 	defer m.mu.Unlock()
 	m.refreshLocked()
 	if proj := m.bindings[projectKey]; proj != nil {
-		for _, candidate := range workspaceChannelKeyCandidates(channelKey) {
-			delete(proj, candidate)
+		// Do not remove the parent group binding when unbinding a scoped
+		// conversation. Keep the bare-key deletion for pre-scoped bindings.
+		delete(proj, channelKey)
+		legacyKey := legacyWorkspaceChannelKey(channelKey)
+		if legacyKey != channelKey {
+			delete(proj, legacyKey)
 		}
 		if len(proj) == 0 {
 			delete(m.bindings, projectKey)
